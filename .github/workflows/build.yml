@@ -1,0 +1,37 @@
+name: Build ETS2 HotColdRadar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build x64 DLL and test
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure x64 build
+        run: cmake -S . -B build -A x64
+
+      - name: Compile Release DLL
+        run: cmake --build build --config Release --parallel
+
+      - name: Run autonomous tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Publish compiled DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: ets2-hotcold-radar-windows-x64
+          path: build/Release/hotcold_radar.dll
+          if-no-files-found: error
+          retention-days: 14
