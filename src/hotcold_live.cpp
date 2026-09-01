@@ -9,11 +9,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include "scssdk_telemetry.h"
+#include "common/scssdk_telemetry_common_gameplay_events.h"
 #include "common/scssdk_telemetry_truck_common_channels.h"
 #include "eurotrucks2/scssdk_eut2.h"
 
@@ -47,6 +49,8 @@ GetPlacement get_placement = nullptr;
 unsigned char *game_base = nullptr;
 std::atomic<bool> discovery{false}, enabled{true}, driving{false}, running{false};
 std::atomic<unsigned long long> captures{0}, removals{0}, capture_errors{0};
+std::atomic<unsigned long long> alerts{0}, beeps{0}, audio_errors{0};
+std::atomic<unsigned long long> camera_fines{0}, police_fines{0};
 std::atomic<float> speed_mps{0.0f};
 std::atomic<ULONGLONG> speed_tick{0};
 std::mutex camera_mutex, state_mutex;
@@ -60,7 +64,7 @@ std::thread worker;
 
 struct Config {
     int radius = 1200, min_interval = 140, max_interval = 2400, duration = 65;
-    int min_hz = 900, max_hz = 1450, cone = 75, max_height = 12;
+    int min_hz = 900, max_hz = 1450, cone = 120, max_height = 50;
     bool custom_wav = true;
 } config;
 std::wstring wav_path;
@@ -69,12 +73,13 @@ void Log(scs_log_type_t level, const char *message) {
     if (game_log) game_log(level, message);
 }
 void CountsLog(const char *event) {
-    char message[256];
+    char message[320];
     std::size_t count;
     { std::lock_guard<std::mutex> lock(camera_mutex); count = cameras.size(); }
     std::snprintf(message, sizeof(message),
-        "[HotColdRadar] %s: active cameras=%zu, captured=%llu, removed=%llu, capture_errors=%llu.",
-        event, count, captures.load(), removals.load(), capture_errors.load());
+        "[HotColdRadar] %s: active=%zu captured=%llu removed=%llu errors=%llu alerts=%llu beeps=%llu audio_errors=%llu camera_fines=%llu police_fines=%llu.",
+        event, count, captures.load(), removals.load(), capture_errors.load(),
+        alerts.load(), beeps.load(), audio_errors.load(), camera_fines.load(), police_fines.load());
     Log(SCS_LOG_TYPE_message, message);
 }
 
@@ -146,7 +151,14 @@ void Capture(void *object, bool require_existing = false) noexcept {
         }
         if (inserted) {
             const auto count = captures.fetch_add(1) + 1;
-            if (count <= 5 || count % 100 == 0) CountsLog("Native camera registered");
+            if (count <= 20 || count % 100 == 0) {
+                char message[320];
+                std::snprintf(message, sizeof(message),
+                    "[HotColdRadar] Native camera #%llu registered at x=%.1f y=%.1f z=%.1f.",
+                    count, camera.x, camera.y, camera.z);
+                Log(SCS_LOG_TYPE_message, message);
+                CountsLog("Camera registration totals");
+            }
         }
     } catch (...) {
         capture_errors.fetch_add(1);
@@ -262,10 +274,53 @@ bool InstallHooks() {
     return true;
 }
 
-struct Detection { bool found = false; double distance = 0; std::uintptr_t id = 0; };
+struct Detection {
+    bool found = false;
+    bool close_fallback = false;
+    double distance = 0;
+    double direction_dot = 0;
+    std::uintptr_t id = 0;
+    Camera camera{};
+};
+
+struct CameraProbe {
+    bool found = false;
+    double distance = 0;
+    double height_difference = 0;
+    double direction_dot = 0;
+    std::uintptr_t id = 0;
+    Camera camera{};
+};
+
+CameraProbe NearestProbe(const scs_value_dplacement_t &p) {
+    CameraProbe probe;
+    probe.distance = std::numeric_limits<double>::infinity();
+    const double angle = p.orientation.heading * 6.2831853071795864769;
+    const double fx = -std::sin(angle), fz = -std::cos(angle);
+    std::lock_guard<std::mutex> lock(camera_mutex);
+    for (const auto &[id, camera] : cameras) {
+        const double dx = camera.x - p.position.x;
+        const double dz = camera.z - p.position.z;
+        const double distance = std::hypot(dx, dz);
+        if (!std::isfinite(distance) || distance >= probe.distance) continue;
+        probe = {
+            true,
+            distance,
+            std::abs(camera.y - p.position.y),
+            distance > 0.001 ? (dx * fx + dz * fz) / distance : 1.0,
+            id,
+            camera,
+        };
+    }
+    return probe;
+}
+
 Detection Nearest(const scs_value_dplacement_t &p) {
     Detection best;
     best.distance = config.radius + 1.0;
+    Detection close;
+    const double close_radius = std::min(450.0, static_cast<double>(config.radius));
+    close.distance = close_radius + 1.0;
     const double angle = p.orientation.heading * 6.2831853071795864769;
     const double fx = -std::sin(angle), fz = -std::cos(angle);
     const double minimum_dot = std::cos(config.cone * 0.017453292519943295);
@@ -275,10 +330,17 @@ Detection Nearest(const scs_value_dplacement_t &p) {
         const double distance = std::hypot(dx, dz);
         if (distance < 0.001 || distance > config.radius ||
             std::abs(c.y - p.position.y) > config.max_height) continue;
-        if ((dx * fx + dz * fz) / distance < minimum_dot) continue;
-        if (distance < best.distance) best = {true, distance, id};
+        const double dot = (dx * fx + dz * fz) / distance;
+        if (distance <= close_radius && distance < close.distance) {
+            close = {true, true, distance, dot, id, c};
+        }
+        if (dot >= minimum_dot && distance < best.distance) {
+            best = {true, false, distance, dot, id, c};
+        }
     }
-    return best;
+    // Native camera placement can sit beside or slightly behind the actual road
+    // trigger. Close range therefore wins even outside the broad heading cone.
+    return close.found && (!best.found || close.distance < best.distance) ? close : best;
 }
 int Interval(double distance) {
     const double fraction = std::clamp(distance / config.radius, 0.0, 1.0);
@@ -294,28 +356,53 @@ bool UsableTelemetry(ULONGLONG now, bool foreground) {
         now - truck_tick <= 1500 && speed_tick.load() != 0 && now - speed_tick.load() <= 1500 &&
         std::isfinite(speed_mps.load()) && speed_mps.load() > 0.5f;
 }
-void Play(double distance) {
+bool Play(double distance) {
+    BOOL played = FALSE;
     if (config.custom_wav && GetFileAttributesW(wav_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        PlaySoundW(wav_path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
-    } else {
+        played = PlaySoundW(wav_path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    }
+    if (!played) {
         const double fraction = std::clamp(distance / config.radius, 0.0, 1.0);
         const auto hz = static_cast<DWORD>(config.max_hz - (config.max_hz - config.min_hz) * fraction);
-        Beep(hz, config.duration);
+        played = Beep(hz, config.duration);
     }
+    if (!played) played = MessageBeep(MB_OK);
+    if (played) {
+        beeps.fetch_add(1);
+        return true;
+    }
+    const auto failures = audio_errors.fetch_add(1) + 1;
+    if (failures <= 5 || failures % 100 == 0) {
+        char message[192];
+        std::snprintf(message, sizeof(message),
+            "[HotColdRadar] Audio playback failed #%llu; Win32 error=%lu.",
+            failures, static_cast<unsigned long>(GetLastError()));
+        Log(SCS_LOG_TYPE_warning, message);
+    }
+    return false;
 }
 void Worker() {
     bool f10_before = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
     bool playing = false;
     ULONGLONG next = 0, status_due = GetTickCount64() + 30000;
+    ULONGLONG probe_due = 0;
     std::uintptr_t last_camera = 0;
     while (WaitForSingleObject(stop_event, 25) == WAIT_TIMEOUT) {
         const auto now = GetTickCount64();
         const bool foreground = Foreground();
         const bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (foreground && f10 && !f10_before) {
-            enabled.store(!enabled.load());
-            Log(SCS_LOG_TYPE_message, enabled.load() ? "[HotColdRadar] F10: enabled." : "[HotColdRadar] F10: disabled.");
-            CountsLog("F10 status");
+            const bool sound_test = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (sound_test) {
+                const bool played = Play(0.0);
+                Log(played ? SCS_LOG_TYPE_message : SCS_LOG_TYPE_warning,
+                    played ? "[HotColdRadar] Ctrl+F10 sound test succeeded."
+                           : "[HotColdRadar] Ctrl+F10 sound test failed.");
+            } else {
+                enabled.store(!enabled.load());
+                Log(SCS_LOG_TYPE_message, enabled.load() ? "[HotColdRadar] F10: enabled." : "[HotColdRadar] F10: disabled.");
+                CountsLog("F10 status");
+            }
             next = 0;
         }
         f10_before = f10;
@@ -329,19 +416,55 @@ void Worker() {
         Detection detection;
         if (usable && enabled.load() && discovery.load()) detection = Nearest(position);
         if (!detection.found) {
+            if (last_camera != 0) {
+                Log(SCS_LOG_TYPE_message, "[HotColdRadar] Camera alert cleared.");
+            }
             if (playing) PlaySoundW(nullptr, nullptr, 0);
             playing = false;
             last_camera = 0;
             next = 0;
+            if (usable && enabled.load() && discovery.load() && now >= probe_due) {
+                const CameraProbe probe = NearestProbe(position);
+                if (probe.found) {
+                    const double minimum_dot = std::cos(config.cone * 0.017453292519943295);
+                    const double close_radius = std::min(450.0, static_cast<double>(config.radius));
+                    const char *reason = probe.distance > config.radius ? "outside-radius" :
+                        probe.height_difference > config.max_height ? "height-difference" :
+                        probe.distance > close_radius && probe.direction_dot < minimum_dot ? "heading" :
+                        "transient-state";
+                    char message[512];
+                    std::snprintf(message, sizeof(message),
+                        "[HotColdRadar] Nearest native camera not alerting: reason=%s distance=%.1f height_diff=%.1f dot=%.3f camera=(%.1f,%.1f,%.1f) truck=(%.1f,%.1f,%.1f) limits=(radius=%d height=%d cone=%d).",
+                        reason, probe.distance, probe.height_difference, probe.direction_dot,
+                        probe.camera.x, probe.camera.y, probe.camera.z,
+                        position.position.x, position.position.y, position.position.z,
+                        config.radius, config.max_height, config.cone);
+                    Log(SCS_LOG_TYPE_message, message);
+                }
+                probe_due = now + 10000;
+            }
         } else {
             const int interval = Interval(detection.distance);
-            if (next > now + interval || last_camera != detection.id) next = now;
+            if (last_camera != detection.id) {
+                const auto alert = alerts.fetch_add(1) + 1;
+                char message[512];
+                std::snprintf(message, sizeof(message),
+                    "[HotColdRadar] Alert #%llu started: distance=%.1f mode=%s dot=%.3f camera=(%.1f,%.1f,%.1f) truck=(%.1f,%.1f,%.1f) heading=%.4f.",
+                    alert, detection.distance, detection.close_fallback ? "close-fallback" : "directional",
+                    detection.direction_dot, detection.camera.x, detection.camera.y, detection.camera.z,
+                    position.position.x, position.position.y, position.position.z,
+                    position.orientation.heading);
+                Log(SCS_LOG_TYPE_message, message);
+                next = now;
+            } else if (next > now + interval) {
+                next = now;
+            }
             if (now >= next) {
-                Play(detection.distance);
-                playing = true;
+                playing = Play(detection.distance);
                 next = now + interval;
             }
             last_camera = detection.id;
+            probe_due = 0;
         }
         if (usable && now >= status_due) {
             CountsLog("Live status");
@@ -367,8 +490,8 @@ void LoadConfig() {
     config.duration = setting(L"beep_duration_ms", 65, 25, 300);
     config.min_hz = setting(L"min_frequency_hz", 900, 200, 3000);
     config.max_hz = setting(L"max_frequency_hz", 1450, config.min_hz, 4000);
-    config.cone = setting(L"heading_cone_degrees", 75, 10, 89);
-    config.max_height = setting(L"maximum_height_difference_m", 12, 2, 100);
+    config.cone = setting(L"heading_cone_degrees", 120, 10, 180);
+    config.max_height = setting(L"maximum_height_difference_m", 50, 2, 500);
     config.custom_wav = setting(L"use_custom_wav", 1, 0, 1) != 0;
 }
 
@@ -386,6 +509,28 @@ void SCSAPIFUNC SpeedEvent(scs_string_t, scs_u32_t, const scs_value_t *value, sc
     const float speed = value && value->type == SCS_VALUE_TYPE_float ? value->value_float.value : 0.0f;
     speed_mps.store(std::isfinite(speed) ? speed : 0.0f);
     speed_tick.store(value ? GetTickCount64() : 0);
+}
+void SCSAPIFUNC GameplayEvent(scs_event_t, const void *event_info, scs_context_t) {
+    if (!event_info) return;
+    const auto &gameplay = *static_cast<const scs_telemetry_gameplay_event_t *>(event_info);
+    if (!gameplay.id ||
+        std::strcmp(gameplay.id, SCS_TELEMETRY_GAMEPLAY_EVENT_player_fined) != 0) return;
+    for (const scs_named_value_t *attribute = gameplay.attributes;
+         attribute && attribute->name; ++attribute) {
+        if (std::strcmp(attribute->name,
+                SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_fine_offence) != 0 ||
+            attribute->value.type != SCS_VALUE_TYPE_string ||
+            !attribute->value.value_string.value) continue;
+        const char *offence = attribute->value.value_string.value;
+        if (std::strcmp(offence, "speeding_camera") == 0) {
+            camera_fines.fetch_add(1);
+            CountsLog("Native speeding_camera fine observed");
+        } else if (std::strcmp(offence, "speeding") == 0) {
+            police_fines.fetch_add(1);
+            CountsLog("Native speeding police fine observed");
+        }
+        return;
+    }
 }
 void SCSAPIFUNC Event(scs_event_t event, const void *, scs_context_t) {
     driving.store(event == SCS_TELEMETRY_EVENT_started);
@@ -408,7 +553,10 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
     game_log = p->common.log;
     LoadConfig();
     const auto flags = SCS_TELEMETRY_CHANNEL_FLAG_each_frame | SCS_TELEMETRY_CHANNEL_FLAG_no_value;
-    if (p->register_for_event(SCS_TELEMETRY_EVENT_started, Event, nullptr) != SCS_RESULT_ok ||
+    const bool gameplay_registered = version == SCS_TELEMETRY_VERSION_1_00 ||
+        p->register_for_event(SCS_TELEMETRY_EVENT_gameplay, GameplayEvent, nullptr) == SCS_RESULT_ok;
+    if (!gameplay_registered ||
+        p->register_for_event(SCS_TELEMETRY_EVENT_started, Event, nullptr) != SCS_RESULT_ok ||
         p->register_for_event(SCS_TELEMETRY_EVENT_paused, Event, nullptr) != SCS_RESULT_ok ||
         p->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_world_placement, SCS_U32_NIL,
             SCS_VALUE_TYPE_dplacement, flags, PlacementEvent, nullptr) != SCS_RESULT_ok ||
@@ -416,6 +564,9 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
             SCS_VALUE_TYPE_float, flags, SpeedEvent, nullptr) != SCS_RESULT_ok) {
         p->unregister_from_event(SCS_TELEMETRY_EVENT_started);
         p->unregister_from_event(SCS_TELEMETRY_EVENT_paused);
+        if (version != SCS_TELEMETRY_VERSION_1_00) {
+            p->unregister_from_event(SCS_TELEMETRY_EVENT_gameplay);
+        }
         p->unregister_from_channel(SCS_TELEMETRY_TRUCK_CHANNEL_world_placement, SCS_U32_NIL, SCS_VALUE_TYPE_dplacement);
         p->unregister_from_channel(SCS_TELEMETRY_TRUCK_CHANNEL_speed, SCS_U32_NIL, SCS_VALUE_TYPE_float);
         Log(SCS_LOG_TYPE_error, "[HotColdRadar] SDK registration failed.");
@@ -429,7 +580,8 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
     running.store(true);
     try { worker = std::thread(Worker); }
     catch (...) { running.store(false); RemoveHooks(); CloseHandle(stop_event); stop_event = nullptr; return SCS_RESULT_generic_error; }
-    Log(SCS_LOG_TYPE_message, "[HotColdRadar] Loaded LIVE v2. F10 toggle (game foreground only); F11/F12 disabled. CSV is not used.");
+    Log(SCS_LOG_TYPE_message,
+        "[HotColdRadar] Loaded LIVE v3. F10 toggle; Ctrl+F10 sound test; broad native-camera detection active.");
     return SCS_RESULT_ok;
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ets2_hotcold_radar VERSION 2.0.0 LANGUAGES CXX)
+project(ets2_hotcold_radar VERSION 3.0.0 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Windows x64 and MSVC are required. Configure with -A x64.")
 endif()

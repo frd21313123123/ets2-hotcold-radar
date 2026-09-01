@@ -47,6 +47,8 @@ std::uintptr_t __fastcall ReleaseStub(void *self) {
 int main(int argc, char **argv) {
     using namespace radar;
     Check(argc == 1 || argc == 2, "optional exe argument");
+    Check(config.cone == 120 && config.max_height == 50,
+        "broad production defaults tolerate roadside trigger placement");
     original_init = InitStub; original_update = UpdateStub;
     original_destroy = DestroyStub; original_release = ReleaseStub;
     get_placement = PlacementStub;
@@ -79,6 +81,8 @@ int main(int argc, char **argv) {
     discovery.store(true);
 
     scs_value_dplacement_t p{};
+    config.cone = 75;
+    config.max_height = 12;
     const Camera cardinal[] = {{0,0,-500}, {-500,0,0}, {0,0,500}, {500,0,0}};
     for (int h = 0; h < 4; ++h) {
         p.orientation.heading = h * .25f;
@@ -100,8 +104,23 @@ int main(int argc, char **argv) {
     Check(Nearest(p).id == 2, "nearest live camera");
     Forget(reinterpret_cast<void *>(2));
     Check(Nearest(p).id == 1, "unloaded camera is no longer detected");
-    p.position.z = -600;
+    p.position.z = -1000;
     Check(!Nearest(p).found, "passed cameras stop alerting");
+    p = {};
+    cameras = {{1, {0,0,300}}};
+    Check(Nearest(p).found && Nearest(p).close_fallback,
+        "close native camera warns even when its anchor is behind the trigger");
+    cameras = {{1, {0,0,451}}};
+    Check(!Nearest(p).found, "far camera behind remains filtered");
+    config.cone = 120;
+    cameras = {{1, {-500,0,0}}};
+    Check(Nearest(p).found && !Nearest(p).close_fallback,
+        "broad default cone accepts roadside camera anchor");
+    cameras = {{1, {0,20,300}}, {2, {0,3,-700}}};
+    const CameraProbe probe = NearestProbe(p);
+    Check(probe.found && probe.id == 1 && probe.distance == 300 &&
+        probe.height_difference == 20 && probe.direction_dot == -1,
+        "diagnostic probe reports the nearest native camera without filtering it");
     int last_interval = 10000;
     for (int distance = 1200; distance >= 0; --distance) {
         const int interval = Interval(distance);
@@ -123,6 +142,21 @@ int main(int argc, char **argv) {
     Check(!truck_valid, "invalid SDK coordinate rejected");
     PlacementEvent(nullptr, 0, nullptr, nullptr);
     Check(!truck_valid, "SDK no-value notification");
+    scs_named_value_t attributes[2]{};
+    attributes[0].name = SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_fine_offence;
+    attributes[0].index = SCS_U32_NIL;
+    attributes[0].value.type = SCS_VALUE_TYPE_string;
+    attributes[0].value.value_string.value = "speeding_camera";
+    scs_telemetry_gameplay_event_t gameplay{};
+    gameplay.id = SCS_TELEMETRY_GAMEPLAY_EVENT_player_fined;
+    gameplay.attributes = attributes;
+    GameplayEvent(SCS_TELEMETRY_EVENT_gameplay, &gameplay, nullptr);
+    Check(camera_fines.load() == 1 && police_fines.load() == 0,
+        "native camera fine telemetry is counted separately");
+    attributes[0].value.value_string.value = "speeding";
+    GameplayEvent(SCS_TELEMETRY_EVENT_gameplay, &gameplay, nullptr);
+    Check(camera_fines.load() == 1 && police_fines.load() == 1,
+        "native police fine telemetry is counted separately");
 
     if (argc == 1) {
         cameras.clear();
